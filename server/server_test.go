@@ -538,6 +538,88 @@ func TestCompleteFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if s.queue == nil || !s.queue.HasPending(recordingName) {
+		t.Fatal("complete marker must enqueue an ingest job")
+	}
+}
+
+func TestObjectPutDoesNotEnqueueJob(t *testing.T) {
+	storageLocation, cleanUp := getStorageLocation(t)
+	defer cleanUp()
+	s := &Server{
+		settings: &Settings{StorageLocation: storageLocation, TokenSecret: tokenSecret},
+	}
+	metadata := map[string]string{"Test-Container": "test"}
+	if status := createContainer(t, metadata, s); status != http.StatusCreated {
+		t.Fatalf("create container %d", status)
+	}
+	if status := createObject(t, s); status != http.StatusCreated {
+		t.Fatalf("create object %d", status)
+	}
+	if s.queue != nil && s.queue.HasPending("test") {
+		t.Fatal("object PUT must not enqueue an ingest job")
+	}
+}
+
+func TestPutObjectIntegrityETag(t *testing.T) {
+	storageLocation, cleanUp := getStorageLocation(t)
+	defer cleanUp()
+	s := &Server{
+		settings: &Settings{StorageLocation: storageLocation, TokenSecret: tokenSecret},
+	}
+	if status := createContainer(t, map[string]string{"Test-Container": "test"}, s); status != http.StatusCreated {
+		t.Fatalf("create container %d", status)
+	}
+
+	body := []byte("hello-clip")
+	req, err := http.NewRequest("PUT", "/v1.0/abc/test/clip.mkv", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := createToken(tokenSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Add("X-Auth-Token", token)
+	req.Header.Set("ETag", "00000000000000000000000000000000")
+	rr := httptest.NewRecorder()
+	s.storageHandler(rr, req)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bad etag status %d", rr.Code)
+	}
+	if _, err := os.Stat(filepath.Join(storageLocation, "test", "clip.mkv")); err == nil {
+		t.Fatal("bad etag must not leave a clip at the final path")
+	}
+
+	req, err = http.NewRequest("PUT", "/v1.0/abc/test/clip.mkv", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Add("X-Auth-Token", token)
+	req.Header.Set("ETag", md5Hex(string(body)))
+	rr = httptest.NewRecorder()
+	s.storageHandler(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("good etag status %d", rr.Code)
+	}
+	if rr.Header().Get("Etag") != md5Hex(string(body)) {
+		t.Fatalf("response etag %s", rr.Header().Get("Etag"))
+	}
+}
+
+func TestS3EnabledFromConfig(t *testing.T) {
+	local := &Settings{StorageBackend: "local", S3: &S3Config{Bucket: "b"}}
+	if local.S3Enabled() {
+		t.Fatal("explicit local backend must not offload")
+	}
+	s3 := &Settings{StorageBackend: "s3", S3: &S3Config{Bucket: "b"}}
+	if !s3.S3Enabled() {
+		t.Fatal("s3 backend with bucket should offload")
+	}
+	implied := &Settings{S3: &S3Config{Bucket: "b"}}
+	if !implied.S3Enabled() {
+		t.Fatal("bucket without backend should enable offload")
+	}
 }
 
 // Check that it's possible to get metadata from an object and container

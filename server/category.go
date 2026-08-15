@@ -33,10 +33,10 @@ func writeCategories(fpath, filename string) error {
 	}
 
 	if _, err := os.Stat(fpath); os.IsNotExist(err) {
-		if err := os.Mkdir(fpath, 0777); err != nil {
+		if err := os.Mkdir(fpath, 0755); err != nil {
 			return err
 		}
 	}
 
-	return os.WriteFile(filepath.Join(fpath, filename), categoriesJson, 0777)
+	return os.WriteFile(filepath.Join(fpath, filename), categoriesJson, 0644)
 }

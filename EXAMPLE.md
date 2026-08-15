@@ -57,6 +57,62 @@ system.
 go test ./...
 ```
 
+## Storage backends
+
+The Swift ingest path always writes to local disk first. That keeps existing
+installs working and avoids uploading a recording before every clip, key,
+GNSS trail, and bookmark has landed.
+
+`settings.cfg` (next to the binary) accepts:
+
+| Field | Default | Description |
+|---|---|---|
+| `StorageBackend` | `local` | `local` keeps objects on disk only. `s3` buffers locally, then offloads a container after it is complete. |
+| `S3.Bucket` | empty | Destination bucket. Required when `StorageBackend` is `s3`. |
+| `S3.Region` | empty | Region for the bucket. |
+| `S3.Prefix` | empty | Optional key prefix (`prefix/container/object`). |
+| `S3.Endpoint` | empty | Optional S3-compatible endpoint. Leave empty for AWS. |
+
+Credentials are read from the environment / default AWS chain. Do not put
+access keys in `settings.cfg` or commit them.
+
+```
+AWS_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN
+AWS_REGION
+S3_BUCKET
+S3_REGION
+S3_PREFIX
+S3_ENDPOINT
+STORAGE_BACKEND
+```
+
+Environment values override the matching fields in `settings.cfg`.
+
+Object PUTs are written to a temp file, fsynced, then renamed into place.
+If the request carries an `ETag` or `Content-MD5`, the digest is checked
+before the rename. A mismatch returns `422` and does not leave a
+complete-looking clip.
+
+When the container metadata `Status` becomes `Complete`, the server writes
+the zero-byte `complete` marker and enqueues one ingest job for that
+container. Cloud upload is keyed off that marker, not each object PUT.
+The queue is stored under `<StorageLocation>/.ingest-queue/` and is
+replayed after process restart.
+
+## Health
+
+Unauthenticated endpoints:
+
+| Path | Meaning |
+|---|---|
+| `/health/live` | Process is up. |
+| `/health/ready` | Local ingest storage is writable. |
+| `/health` | Combined liveness + readiness, plus pending queue depth. |
+
+HTTP listeners shut down with `http.Server.Shutdown` when the service stops.
+
 ## File encryption
 
 During the installation you're first asked to use existing keys, and if

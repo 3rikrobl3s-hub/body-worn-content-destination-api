@@ -31,10 +31,18 @@ ZIP_CONTENT=$(BINARY_WINDOWS) \
 			server/capability.go \
 			server/certificate_test.go \
 			server/configure.go \
+			server/health.go \
+			server/health_test.go \
 			server/logger.go \
+			server/local_storage.go \
 			server/middleware.go \
+			server/queue.go \
+			server/queue_test.go \
+			server/s3.go \
 			server/server_test.go \
 			server/server.go \
+			server/storage.go \
+			server/storage_test.go \
 			CODEOWNERS \
 			CONTRIBUTING.md \
 			decrypt_file.sh \

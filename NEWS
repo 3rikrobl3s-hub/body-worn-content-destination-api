@@ -1,5 +1,12 @@
 Axis Body Worn Content Destination API
 
+Changes in v1.6.14:
+	* Local ingest buffer with atomic object writes (temp, fsync, rename)
+	* Optional S3 offload after container Status=Complete
+	* Persistent ingest queue that survives process restart
+	* Health/readiness endpoints and graceful HTTP shutdown
+	* Structured request logs (request id, container, object, outcome)
+
 Changes in v1.6.13:
 	* Rename API references in README
 		- Renamed from body-worn-integration-api to body-worn-content-destination-api

@@ -89,11 +89,13 @@ func Configure(configPath, version string) error {
 
 	// create storage location if it doesn't exist
 	if _, err := os.Stat(storageLocation); os.IsNotExist(err) {
-		err := os.MkdirAll(storageLocation, 0777)
+		err := os.MkdirAll(storageLocation, 0755)
 		if err != nil {
 			return err
 		}
 	}
+
+	s3cfg := configureS3Offload()
 
 	if !toggleCapabilities {
 		err = writeCapabilities(filepath.Join(storageLocation, "System"), "Capabilities.json")
@@ -119,6 +121,12 @@ func Configure(configPath, version string) error {
 		publicKeyID:             publicKeyID,
 		TokenSecret:             tokenSecret,
 		fullStoreAndReadSupport: toggleCapabilities,
+		S3:                      s3cfg,
+	}
+	if s3cfg != nil && s3cfg.Bucket != "" {
+		settings.StorageBackend = "s3"
+	} else {
+		settings.StorageBackend = "local"
 	}
 
 	confJson, _ := json.Marshal(settings)
@@ -132,6 +140,36 @@ func Configure(configPath, version string) error {
 	}
 
 	return nil
+}
+
+func configureS3Offload() *S3Config {
+	if !yesNoQuestion("Enable S3 offload after a recording is complete? (Y/N)") {
+		return nil
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	fmt.Println("S3 bucket name >")
+	scanner.Scan()
+	bucket := strings.TrimSpace(scanner.Text())
+	if bucket == "" {
+		fmt.Println("No bucket entered; S3 offload disabled. Local disk remains the ingest buffer.")
+		return nil
+	}
+	fmt.Println("S3 region (for example us-east-1) >")
+	scanner.Scan()
+	region := strings.TrimSpace(scanner.Text())
+	fmt.Println("S3 key prefix (optional) >")
+	scanner.Scan()
+	prefix := strings.TrimSpace(scanner.Text())
+	fmt.Println("S3-compatible endpoint URL (optional, leave empty for AWS) >")
+	scanner.Scan()
+	endpoint := strings.TrimSpace(scanner.Text())
+	fmt.Println("S3 credentials are read from the environment (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY). Do not store secrets in settings.cfg.")
+	return &S3Config{
+		Bucket:   bucket,
+		Region:   region,
+		Prefix:   prefix,
+		Endpoint: endpoint,
+	}
 }
 
 func generateConnectionFile(certPath, version string, s Settings) error {
