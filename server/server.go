@@ -1,18 +1,22 @@
 package server
 
 import (
+	"context"
 	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -45,6 +49,8 @@ type Settings struct {
 	publicKeyID             string
 	TokenSecret             []byte
 	fullStoreAndReadSupport bool
+	StorageBackend          string    `json:"StorageBackend,omitempty"`
+	S3                      *S3Config `json:"S3,omitempty"`
 }
 
 // Config represents the contents of the connection file used to configure the SCU
@@ -82,6 +88,12 @@ type Server struct {
 	scheme       string
 	settings     *Settings
 	settingsPath string
+	storage      Storage
+	queue        *JobQueue
+	uploader     Uploader
+	offload      bool
+	httpServers  []*http.Server
+	depsOnce     sync.Once
 }
 
 func New(settingsPath string) (*Server, error) {
@@ -101,8 +113,124 @@ func New(settingsPath string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	applyEnvOverrides(&conf)
 
-	return &Server{settings: &conf, settingsPath: settingsPath}, nil
+	s := &Server{settings: &conf, settingsPath: settingsPath}
+	var initErr error
+	s.depsOnce.Do(func() {
+		initErr = s.initDeps()
+	})
+	if initErr != nil {
+		return nil, initErr
+	}
+	return s, nil
+}
+
+func applyEnvOverrides(s *Settings) {
+	if v := os.Getenv("STORAGE_BACKEND"); v != "" {
+		s.StorageBackend = v
+	}
+	bucket := firstEnv("S3_BUCKET", "AWS_S3_BUCKET")
+	region := firstEnv("S3_REGION", "AWS_REGION")
+	prefix := os.Getenv("S3_PREFIX")
+	endpoint := firstEnv("S3_ENDPOINT", "AWS_ENDPOINT_URL")
+	if bucket == "" && region == "" && prefix == "" && endpoint == "" {
+		return
+	}
+	if s.S3 == nil {
+		s.S3 = &S3Config{}
+	}
+	if bucket != "" {
+		s.S3.Bucket = bucket
+	}
+	if region != "" {
+		s.S3.Region = region
+	}
+	if prefix != "" {
+		s.S3.Prefix = prefix
+	}
+	if endpoint != "" {
+		s.S3.Endpoint = endpoint
+	}
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Settings) S3Enabled() bool {
+	if s == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(s.StorageBackend), "local") {
+		return false
+	}
+	return s.S3 != nil && strings.TrimSpace(s.S3.Bucket) != ""
+}
+
+func (s *Settings) S3Prefix() string {
+	if s == nil || s.S3 == nil {
+		return ""
+	}
+	return strings.Trim(s.S3.Prefix, "/")
+}
+
+func (s *Server) initDeps() error {
+	if s.settings == nil || s.settings.StorageLocation == "" {
+		return errors.New("storage location is not configured")
+	}
+	if strings.EqualFold(strings.TrimSpace(s.settings.StorageBackend), "s3") && (s.settings.S3 == nil || strings.TrimSpace(s.settings.S3.Bucket) == "") {
+		return errors.New("StorageBackend is s3 but S3.Bucket is empty")
+	}
+	if s.storage == nil {
+		s.storage = NewLocalStorage(s.settings.StorageLocation)
+	}
+	s.offload = s.settings.S3Enabled()
+	if s.uploader == nil {
+		if s.offload {
+			up, err := NewS3Uploader(s.settings.S3)
+			if err != nil {
+				return fmt.Errorf("s3 uploader: %w", err)
+			}
+			s.uploader = up
+		} else {
+			s.uploader = localIngestUploader{}
+		}
+	}
+	if s.queue == nil {
+		q, err := NewJobQueue(filepath.Join(s.settings.StorageLocation, queueDirName), s.storage, s.uploader, s.settings.S3Prefix(), s.offload)
+		if err != nil {
+			return err
+		}
+		s.queue = q
+	}
+	return nil
+}
+
+func (s *Server) ensureDeps() {
+	s.depsOnce.Do(func() {
+		if err := s.initDeps(); err != nil {
+			logEvent(slog.LevelError, "storage init failed", "err", err, "outcome", "error")
+		}
+	})
+}
+
+func expectedMD5Hex(r *http.Request) string {
+	if etag := r.Header.Get("ETag"); etag != "" {
+		return strings.Trim(etag, `"`)
+	}
+	if cmd5 := r.Header.Get("Content-MD5"); cmd5 != "" {
+		raw, err := base64.StdEncoding.DecodeString(cmd5)
+		if err == nil && len(raw) == md5.Size {
+			return hex.EncodeToString(raw)
+		}
+	}
+	return ""
 }
 
 func newError(StatusCode int, Text string) *swift.Error {
@@ -123,25 +251,29 @@ func (s *Server) authentication(w http.ResponseWriter, r *http.Request) {
 		username = r.Header[UserNameTag][0]
 		password = r.Header[PasswordTag][0]
 	} else {
-		logger.Error("Call to auth without credentials")
+		logEvent(slog.LevelError, "auth missing credentials", "request_id", requestIDFrom(r), "outcome", "unauthorized")
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 		return
 	}
 	AccessToken, err := auth(username, password, s.settings.Username, s.settings.Password, s.settings.TokenSecret)
 	if err != nil {
-		logger.Errorf("Authentication error: %v", err)
+		logEvent(slog.LevelError, "authentication failed", "request_id", requestIDFrom(r), "user", username, "err", err, "outcome", "unauthorized")
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 		return
 	}
 	w.Header().Set(TokenTag, AccessToken)
-	logger.Info(r.Host + RootStorageEndpoint)
 	w.Header().Set(StorageUrlTag, fmt.Sprintf(s.scheme+"%s%s", r.Host, RootStorageEndpoint))
-	logger.Info("User " + username + " was successfully authenticated")
+	logEvent(slog.LevelInfo, "authenticated", "request_id", requestIDFrom(r), "user", username, "outcome", "ok")
 }
 
 func (s *Server) storageHandler(w http.ResponseWriter, r *http.Request) {
+	s.ensureDeps()
+	if s.storage == nil {
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
 	if err := verifyToken(r.Header[TokenTag], s.settings.TokenSecret); err != nil {
-		logger.Errorf("Token verification error: %v", err)
+		logEvent(slog.LevelError, "token verification failed", "request_id", requestIDFrom(r), "err", err, "outcome", "unauthorized")
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 		return
 	}
@@ -162,14 +294,14 @@ func (s *Server) storageHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	target := getTarget(r)
 	if target != "System/Capabilities.json" && target != "System/Categories.json" {
-		logger.Error("Unauthorized attempt to access object: %s", target)
+		logEvent(slog.LevelError, "get forbidden", "request_id", requestIDFrom(r), "object", target, "outcome", "forbidden")
 		e := swift.Forbidden
 		http.Error(w, e.Text, e.StatusCode)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.settings.StorageLocation, target))
+	data, err := s.storage.ReadFile(target)
 	if err != nil {
-		logger.Error(err)
+		logEvent(slog.LevelError, "get object failed", "request_id", requestIDFrom(r), "object", target, "err", err, "outcome", "error")
 		if os.IsNotExist(err) {
 			e := swift.ObjectNotFound
 			http.Error(w, e.Text, e.StatusCode)
@@ -186,7 +318,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Etag", fmt.Sprintf("%x", hash))
 	_, err = w.Write(data)
 	if err != nil {
-		logger.Error(err)
+		logEvent(slog.LevelError, "get write failed", "request_id", requestIDFrom(r), "object", target, "err", err, "outcome", "error")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 	}
 }
@@ -210,7 +342,7 @@ func (s *Server) handleGetMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	logger.Error(err)
+	logEvent(slog.LevelError, "metadata not found", "request_id", requestIDFrom(r), "object", target, "err", err, "outcome", "not_found")
 	e := swift.ObjectNotFound
 	if container {
 		e = swift.ContainerNotFound
@@ -235,47 +367,31 @@ func (s *Server) getMetadataFilePath(carrier string) (string, bool, error) {
 
 func (s *Server) handleCreation(w http.ResponseWriter, r *http.Request) {
 	target := getTarget(r)
+	reqID := requestIDFrom(r)
 
 	created := true
-	switch len(strings.Split(target, "/")) {
+	parts := strings.Split(target, "/")
+	switch len(parts) {
 	case 1:
-
-		logger.Info("Creating Container " + target)
-		if _, err := os.Stat(filepath.Join(s.settings.StorageLocation, target)); os.IsNotExist(err) {
-			if err := os.Mkdir(filepath.Join(s.settings.StorageLocation, target), 0777); err != nil {
-				logger.Error(err)
-				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-				return
-			}
-			created = true
-		} else {
-			created = false
+		var err error
+		created, err = s.storage.CreateContainer(target)
+		if err != nil {
+			s.writeStorageError(w, r, target, "", err)
+			return
 		}
+		logEvent(slog.LevelInfo, "container put", "request_id", reqID, "container", target, "outcome", createdOutcome(created))
 
 	case 2:
-		fp, err := os.Create(filepath.Join(s.settings.StorageLocation, target))
+		sum, err := s.storage.WriteObject(parts[0], parts[1], r.Body, expectedMD5Hex(r))
 		if err != nil {
-			logger.Error(err)
-			if e, ok := err.(*os.PathError); ok && e.Err == syscall.ENOSPC {
-				http.Error(w, http.StatusText(http.StatusInsufficientStorage), http.StatusInsufficientStorage)
-			} else {
-				//The container doesn't exist.
-				http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
-			}
+			s.writeStorageError(w, r, parts[0], parts[1], err)
 			return
 		}
-		defer fp.Close()
-		if _, err := io.Copy(fp, r.Body); err != nil {
-			logger.Error(err)
-			if e, ok := err.(*os.PathError); ok && e.Err == syscall.ENOSPC {
-				http.Error(w, http.StatusText(http.StatusInsufficientStorage), http.StatusInsufficientStorage)
-			} else {
-				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			}
-			return
+		if sum != "" {
+			w.Header().Set("Etag", sum)
 		}
 		created = true
-		logger.Info("Created: " + target + "\n")
+		logEvent(slog.LevelInfo, "object put", "request_id", reqID, "container", parts[0], "object", parts[1], "etag", sum, "outcome", "created")
 
 	default:
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
@@ -292,10 +408,35 @@ func (s *Server) handleCreation(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func createdOutcome(created bool) string {
+	if created {
+		return "created"
+	}
+	return "accepted"
+}
+
+func (s *Server) writeStorageError(w http.ResponseWriter, r *http.Request, container, object string, err error) {
+	reqID := requestIDFrom(r)
+	switch {
+	case errors.Is(err, ErrIntegrityMismatch):
+		logEvent(slog.LevelError, "object integrity failed", "request_id", reqID, "container", container, "object", object, "err", err, "outcome", "integrity_failed")
+		http.Error(w, http.StatusText(http.StatusUnprocessableEntity), http.StatusUnprocessableEntity)
+	case errors.Is(err, ErrInsufficientStorage):
+		logEvent(slog.LevelError, "insufficient storage", "request_id", reqID, "container", container, "object", object, "err", err, "outcome", "insufficient_storage")
+		http.Error(w, http.StatusText(http.StatusInsufficientStorage), http.StatusInsufficientStorage)
+	case errors.Is(err, ErrContainerNotFound), os.IsNotExist(err):
+		logEvent(slog.LevelError, "container not found", "request_id", reqID, "container", container, "object", object, "err", err, "outcome", "not_found")
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+	default:
+		logEvent(slog.LevelError, "storage write failed", "request_id", reqID, "container", container, "object", object, "err", err, "outcome", "error")
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+	}
+}
+
 func (s *Server) handlePutMetadata(r *http.Request, carrier string) *swift.Error {
 	metaPath, container, err := s.getMetadataFilePath(carrier)
 	if err != nil {
-		logger.Error(err)
+		logEvent(slog.LevelError, "metadata path invalid", "request_id", requestIDFrom(r), "object", carrier, "err", err, "outcome", "not_found")
 		return swift.ContainerNotFound
 	}
 	newMeta := parseMetadata(r)
@@ -305,16 +446,15 @@ func (s *Server) handlePutMetadata(r *http.Request, carrier string) *swift.Error
 		case errors.Is(err, os.ErrNotExist):
 			err2 := storeMetadata(metaPath, newMeta)
 			if err2 != nil {
-				logger.Error(err2)
+				logEvent(slog.LevelError, "store container metadata failed", "request_id", requestIDFrom(r), "container", carrier, "err", err2, "outcome", "error")
 				return swift.ContainerNotFound
 			}
 			return nil
 		case err != nil:
-			logger.Error(err)
+			logEvent(slog.LevelError, "container metadata corrupt", "request_id", requestIDFrom(r), "container", carrier, "err", err, "outcome", "recovered")
 			err = backupMetadata(metaPath)
 			if err != nil {
-				logger.Error("Failed to backup old meta data")
-				logger.Error(err)
+				logEvent(slog.LevelError, "metadata backup failed", "request_id", requestIDFrom(r), "container", carrier, "err", err, "outcome", "error")
 			}
 			storeMetadata(metaPath, newMeta)
 			return nil
@@ -323,13 +463,18 @@ func (s *Server) handlePutMetadata(r *http.Request, carrier string) *swift.Error
 		storeMetadata(metaPath, oldMeta)
 		return nil
 	} else {
-		if _, err := os.Stat(path.Dir(filepath.Join(s.settings.StorageLocation, carrier))); os.IsNotExist(err) {
-			logger.Error(err)
+		if s.storage != nil && !s.storage.ContainerExists(path.Dir(carrier)) {
+			logEvent(slog.LevelError, "object container missing", "request_id", requestIDFrom(r), "object", carrier, "outcome", "not_found")
 			return swift.ObjectNotFound
 		}
+		if s.storage == nil {
+			if _, err := os.Stat(path.Dir(filepath.Join(s.settings.StorageLocation, carrier))); os.IsNotExist(err) {
+				return swift.ObjectNotFound
+			}
+		}
 		if err := storeMetadata(metaPath, newMeta); err != nil {
-			logger.Error(err)
-			if e, ok := err.(*os.PathError); ok && e.Err == syscall.ENOSPC {
+			logEvent(slog.LevelError, "store object metadata failed", "request_id", requestIDFrom(r), "object", carrier, "err", err, "outcome", "error")
+			if errors.Is(err, ErrInsufficientStorage) {
 				return newError(507, "Insufficient Storage")
 			}
 			return swift.ObjectCorrupted
@@ -349,13 +494,14 @@ func getTarget(r *http.Request) string {
 }
 
 func (s *Server) handlePostMetadata(w http.ResponseWriter, r *http.Request) {
-	logger.Info("Got MetadataUpdate.")
 	target := getTarget(r)
+	reqID := requestIDFrom(r)
+	logEvent(slog.LevelInfo, "metadata update", "request_id", reqID, "object", target, "outcome", "received")
 
 	metafilename, container, err := s.getMetadataFilePath(target)
 
 	if err != nil {
-		logger.Error(err)
+		logEvent(slog.LevelError, "metadata path invalid", "request_id", reqID, "object", target, "err", err, "outcome", "error")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 
@@ -372,35 +518,36 @@ func (s *Server) handlePostMetadata(w http.ResponseWriter, r *http.Request) {
 			case *os.PathError:
 				err2 := storeMetadata(metafilename, newMeta)
 				if err2 != nil {
-					logger.Error(err2)
+					logEvent(slog.LevelError, "store container metadata failed", "request_id", reqID, "container", target, "err", err2, "outcome", "not_found")
 					http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 					return
 				}
-				logger.Error(err)
+				logEvent(slog.LevelError, "container metadata missing", "request_id", reqID, "container", target, "err", err, "outcome", "created")
 			default:
-				logger.Error(err)
+				logEvent(slog.LevelError, "container metadata corrupt", "request_id", reqID, "container", target, "err", err, "outcome", "recovered")
 				err = backupMetadata(metafilename)
 				if err != nil {
-					logger.Error("Failed to backup metadata")
-					logger.Error(err)
+					logEvent(slog.LevelError, "metadata backup failed", "request_id", reqID, "container", target, "err", err, "outcome", "error")
 				}
 				storeMetadata(metafilename, newMeta)
 			}
 		}
 		if newMeta["Status"] == "Complete" {
-			_, err = os.Create(filepath.Join(s.settings.StorageLocation, target, "complete"))
-			if err != nil {
-				logger.Error("Failed to create a complete file")
-				logger.Error(err)
-			}
-
+			s.markContainerComplete(r, target)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	} else {
-		if _, err := os.Stat(filepath.Join(s.settings.StorageLocation, target)); os.IsNotExist(err) {
+		if s.storage != nil && !s.storage.Exists(target) {
 			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
-			logger.Error(err)
+			logEvent(slog.LevelError, "object missing", "request_id", reqID, "object", target, "outcome", "not_found")
 			return
+		}
+		if s.storage == nil {
+			if _, err := os.Stat(filepath.Join(s.settings.StorageLocation, target)); os.IsNotExist(err) {
+				http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+				logEvent(slog.LevelError, "object missing", "request_id", reqID, "object", target, "err", err, "outcome", "not_found")
+				return
+			}
 		}
 		if err := storeMetadata(metafilename, newMeta); err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -410,29 +557,42 @@ func (s *Server) handlePostMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) markContainerComplete(r *http.Request, container string) {
+	reqID := requestIDFrom(r)
+	if s.storage != nil {
+		if err := s.storage.WriteCompleteMarker(container); err != nil {
+			logEvent(slog.LevelError, "complete marker failed", "request_id", reqID, "container", container, "err", err, "outcome", "error")
+			return
+		}
+	} else {
+		if err := atomicWriteFile(filepath.Join(s.settings.StorageLocation, container, CompleteMarkerName), nil); err != nil {
+			logEvent(slog.LevelError, "complete marker failed", "request_id", reqID, "container", container, "err", err, "outcome", "error")
+			return
+		}
+	}
+	logEvent(slog.LevelInfo, "complete marker written", "request_id", reqID, "container", container, "outcome", "complete")
+	if s.queue != nil {
+		if err := s.queue.Enqueue(container); err != nil {
+			logEvent(slog.LevelError, "enqueue ingest job failed", "request_id", reqID, "container", container, "err", err, "outcome", "error")
+			return
+		}
+		logEvent(slog.LevelInfo, "ingest job enqueued", "request_id", reqID, "container", container, "outcome", "enqueued")
+	}
+}
+
 // TODO maybe make sure that there can be multiple backupfiles
 func backupMetadata(metadatapath string) error {
-	fp, err := os.Create(metadatapath + ".bac")
+	data, err := os.ReadFile(metadatapath)
 	if err != nil {
 		return err
 	}
-	defer fp.Close()
-	f, err := os.Open(metadatapath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := io.Copy(fp, f); err != nil {
-		return err
-	}
-	return nil
-
+	return atomicWriteFile(metadatapath+".bac", data)
 }
 
 func URLDecode(s string) string {
 	us, err := url.PathUnescape(s)
 	if err != nil {
-		logger.Warning("Strange encoding, returning as is: " + s)
+		logEvent(slog.LevelWarn, "url decode failed", "value", s, "outcome", "passthrough")
 		return s
 	}
 	return us
@@ -478,19 +638,12 @@ func updateMetadata(oldMeta, newMeta map[string]string) {
 func storeMetadata(name string, metadata map[string]string) error {
 	jsonString, err := json.MarshalIndent(metadata, "", "")
 	if err != nil {
-		logger.Error(err)
+		logEvent(slog.LevelError, "marshal metadata failed", "err", err, "outcome", "error")
 		return err
-	} else {
-		f, err := os.Create(name)
-		if err != nil {
-			logger.Error(err)
-			return err
-		}
-		defer f.Close()
-		if _, err := f.Write(jsonString); err != nil {
-			logger.Error(err)
-			return err
-		}
+	}
+	if err := atomicWriteFile(name, jsonString); err != nil {
+		logEvent(slog.LevelError, "write metadata failed", "path", name, "err", err, "outcome", "error")
+		return err
 	}
 	return nil
 }
@@ -556,46 +709,78 @@ func verifyToken(tokenString []string, tokenSecret []byte) error {
 	return errors.New("failed to validate token")
 }
 
-func startHTTPSServer(settingsPath, ip, port string, index int, handler http.Handler) {
-	logger.Info("Server listens on " + ip + ":" + port + "...")
-	err := http.ListenAndServeTLS(ip+":"+port,
-		filepath.Join(settingsPath, buildCertName(index)),
-		filepath.Join(settingsPath, buildKeyName(index)),
-		handler)
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(RootAuthEndpoint, s.authentication)
+	mux.HandleFunc(RootStorageEndpoint+"/", s.storageHandler)
+	mux.HandleFunc(HealthEndpoint, s.handleHealth)
+	mux.HandleFunc(LivenessEndpoint, s.handleLiveness)
+	mux.HandleFunc(ReadinessEndpoint, s.handleReadiness)
+	return withRequestID(logRequestResponse(returnStatusFromEnv(mux)))
+}
 
-	if err != nil {
-		logger.Error("Failed to start server on " + ip + ":" + port + ", " + err.Error())
+func (s *Server) newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 }
 
-func startHTTPServer(ip, port string, handler http.Handler) {
-	logger.Info("Server listens on " + ip + ":" + port + "...")
-	err := http.ListenAndServe(ip+":"+port, handler)
-
-	if err != nil {
-		logger.Error("Failed to start server on " + ip + ":" + port + ", " + err.Error())
+func (s *Server) Shutdown(ctx context.Context) error {
+	var first error
+	for _, srv := range s.httpServers {
+		if err := srv.Shutdown(ctx); err != nil && first == nil {
+			first = err
+		}
 	}
-
+	if s.queue != nil {
+		s.queue.Stop()
+	}
+	return first
 }
 
 func (s *Server) Run(exit chan struct{}) {
-
-	http.HandleFunc(RootAuthEndpoint, s.authentication)
-	http.HandleFunc(RootStorageEndpoint+"/", s.storageHandler)
-
-	handler := logRequestResponse(returnStatusFromEnv(http.DefaultServeMux))
+	s.ensureDeps()
+	handler := s.Handler()
 
 	if s.settings.UseHttps {
 		s.scheme = "https://"
-		for i, ip := range s.settings.IPs {
-			go startHTTPSServer(s.settingsPath, ip, s.settings.Port, i, handler)
-		}
 	} else {
 		s.scheme = "http://"
-
-		for _, ip := range s.settings.IPs {
-			go startHTTPServer(ip, s.settings.Port, handler)
-		}
 	}
+
+	for i, ip := range s.settings.IPs {
+		addr := ip + ":" + s.settings.Port
+		srv := s.newHTTPServer(addr, handler)
+		s.httpServers = append(s.httpServers, srv)
+		logEvent(slog.LevelInfo, "server listening", "addr", addr, "https", s.settings.UseHttps, "outcome", "listen")
+		go func(srv *http.Server, index int) {
+			var err error
+			if s.settings.UseHttps {
+				err = srv.ListenAndServeTLS(
+					filepath.Join(s.settingsPath, buildCertName(index)),
+					filepath.Join(s.settingsPath, buildKeyName(index)),
+				)
+			} else {
+				err = srv.ListenAndServe()
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logEvent(slog.LevelError, "server failed", "addr", srv.Addr, "err", err, "outcome", "error")
+			}
+		}(srv, i)
+	}
+
+	if s.queue != nil {
+		s.queue.Start()
+	}
+
 	<-exit
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		logEvent(slog.LevelError, "graceful shutdown failed", "err", err, "outcome", "error")
+	} else {
+		logEvent(slog.LevelInfo, "server stopped", "outcome", "shutdown")
+	}
 }

@@ -33,17 +33,22 @@ func init() {
 
 // struct for running server as service, implements Interface from kardianos/service
 type mediaStorageService struct {
-	exit chan struct{}
+	exit    chan struct{}
+	stopped chan struct{}
 }
 
 func (m *mediaStorageService) Start(s service.Service) error {
 	// Start should not block. Do the actual work async.
-	m.run()
+	m.exit = make(chan struct{})
+	m.stopped = make(chan struct{})
+	go func() {
+		defer close(m.stopped)
+		m.run()
+	}()
 	return nil
 }
 
 func (m *mediaStorageService) run() {
-	m.exit = make(chan struct{})
 	server.SetLogger(logger)
 	s, err := server.New(exePath)
 	if err != nil {
@@ -52,12 +57,17 @@ func (m *mediaStorageService) run() {
 	}
 	logger.Info("Starting Axis body worn Swift service example: " + version)
 	logger.Info("Built on " + buildTime)
-	go s.Run(m.exit)
+	s.Run(m.exit)
 }
 
 func (m *mediaStorageService) Stop(s service.Service) error {
 	logger.Info("Shutting down")
-	close(m.exit)
+	if m.exit != nil {
+		close(m.exit)
+	}
+	if m.stopped != nil {
+		<-m.stopped
+	}
 	return nil
 }
 

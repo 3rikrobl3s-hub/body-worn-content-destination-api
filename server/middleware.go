@@ -1,11 +1,41 @@
 package server
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/google/uuid"
 )
+
+type contextKey string
+
+const requestIDKey contextKey = "request_id"
+
+func requestIDFrom(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if v, ok := r.Context().Value(requestIDKey).(string); ok {
+		return v
+	}
+	return r.Header.Get("X-Request-Id")
+}
+
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-Id")
+		if id == "" {
+			id = uuid.NewString()
+		}
+		w.Header().Set("X-Request-Id", id)
+		ctx := context.WithValue(r.Context(), requestIDKey, id)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
 // returnStatusFromEnv is a http middleware that overrides a request handler with a
 // custom handler that returns the http status defined in `DEBUG_MSS_HTTP_STATUS` env var.
@@ -102,9 +132,19 @@ func logRequestResponse(handler http.Handler) http.Handler {
 		}
 		handler.ServeHTTP(logWriter, r)
 
-		logger.Infof("%s %s %s%s : Status %d %s\n",
-			r.RemoteAddr, r.Method, r.Host, r.URL.String(),
-			logWriter.status, http.StatusText(logWriter.status),
+		outcome := "ok"
+		if logWriter.status >= 500 {
+			outcome = "error"
+		} else if logWriter.status >= 400 {
+			outcome = "rejected"
+		}
+		logEvent(slog.LevelInfo, "request",
+			"request_id", requestIDFrom(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", logWriter.status,
+			"remote", r.RemoteAddr,
+			"outcome", outcome,
 		)
 	})
 }

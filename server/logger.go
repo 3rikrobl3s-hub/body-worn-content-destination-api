@@ -1,7 +1,11 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"strings"
 	"sync"
 )
 
@@ -22,6 +26,9 @@ var (
 
 func init() {
 	logger = &DefaultLogger{}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	})))
 }
 
 func SetLogger(l ServerLogger) {
@@ -53,11 +60,19 @@ func (l Level) String() string {
 }
 
 func (l DefaultLogger) log(level Level, v ...interface{}) {
-	fmt.Printf("%s: %s", level, fmt.Sprintln(v...))
+	msg := strings.TrimSpace(fmt.Sprintln(v...))
+	switch level {
+	case Error:
+		slog.Error(msg)
+	case Warning:
+		slog.Warn(msg)
+	default:
+		slog.Info(msg)
+	}
 }
 
 func (l DefaultLogger) logf(level Level, format string, v ...interface{}) {
-	fmt.Printf("%s: %s\n", level, fmt.Sprintf(format, v...))
+	l.log(level, fmt.Sprintf(format, v...))
 }
 
 func (l DefaultLogger) Error(v ...interface{}) error {
@@ -77,7 +92,6 @@ func (l DefaultLogger) Errorf(format string, a ...interface{}) error {
 	l.logf(Error, format, a...)
 	return nil
 }
-
 func (l DefaultLogger) Warningf(format string, a ...interface{}) error {
 	l.logf(Warning, format, a...)
 	return nil
@@ -85,4 +99,37 @@ func (l DefaultLogger) Warningf(format string, a ...interface{}) error {
 func (l DefaultLogger) Infof(format string, a ...interface{}) error {
 	l.logf(Info, format, a...)
 	return nil
+}
+
+func logEvent(level slog.Level, msg string, args ...any) {
+	slog.Log(context.Background(), level, msg, args...)
+	loggerMutex.Lock()
+	l := logger
+	loggerMutex.Unlock()
+	if l == nil {
+		return
+	}
+	if _, isDefault := l.(*DefaultLogger); isDefault {
+		return
+	}
+	line := compactLog(msg, args...)
+	if level >= slog.LevelError {
+		l.Error(line)
+		return
+	}
+	if level >= slog.LevelWarn {
+		l.Warning(line)
+		return
+	}
+	l.Info(line)
+}
+
+func compactLog(msg string, args ...any) string {
+	var b strings.Builder
+	b.WriteString(msg)
+	for i := 0; i+1 < len(args); i += 2 {
+		b.WriteByte(' ')
+		fmt.Fprintf(&b, "%v=%v", args[i], args[i+1])
+	}
+	return b.String()
 }
