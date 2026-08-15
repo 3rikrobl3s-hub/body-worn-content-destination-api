@@ -27,3 +27,19 @@ jobs:
     - name: Make
       run: make
 
+  cloud:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.24"
+    - name: Test catalog
+      run: go test ./...
+    - name: Build catalog
+      run: go build -o /tmp/catalog ./cmd/catalog
+
