@@ -2,6 +2,8 @@ settings.cfg
 main
 config.json
 storage
+!cloud/internal/storage/
+!cloud/internal/storage/**
 *_server.crt
 *_server.key
 AxisBodyWornSwiftServiceExample*
