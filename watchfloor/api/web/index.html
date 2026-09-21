@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watchfloor</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <section id="login" class="login">
+    <div class="login-card">
+      <p class="eyebrow">In-house dispatch</p>
+      <h1>Watchfloor</h1>
+      <p id="login-blurb" class="muted">Ranked detections from Axis Object Analytics. Nothing is suppressed.</p>
+      <div id="logins" class="login-actions"></div>
+      <form id="token-form">
+        <label for="token">Dispatcher token</label>
+        <input id="token" name="token" autocomplete="off" spellcheck="false">
+        <button type="submit">Enter floor</button>
+      </form>
+    </div>
+  </section>
+
+  <div id="app" class="app hidden">
+    <header class="top">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div>
+          <strong id="deployment">Watchfloor</strong>
+          <span id="who" class="muted"></span>
+        </div>
+      </div>
+      <p id="reasoner-banner" class="banner hidden"></p>
+      <div class="top-actions">
+        <span id="queue-count" class="count">0 open</span>
+        <button type="button" id="default-wall">Default wall</button>
+        <button type="button" id="prairie-wall">Prairie uplink (80)</button>
+        <button type="button" id="sign-out">Sign out</button>
+      </div>
+    </header>
+    <div class="shell">
+      <section class="wall" aria-label="Live wall">
+        <div class="wall-bar">
+          <h2>Live wall</h2>
+          <p id="uplink-summary" class="muted">No tiles admitted.</p>
+        </div>
+        <div id="tiles" class="tiles"></div>
+      </section>
+      <aside class="queue" aria-label="Alert queue">
+        <div class="queue-head">
+          <h2>Queue</h2>
+          <p class="muted">Severity, then newest. Unranked stays above routine traffic.</p>
+        </div>
+        <div id="queue"></div>
+      </aside>
+    </div>
+    <section id="detail" class="detail hidden" aria-live="polite"></section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
