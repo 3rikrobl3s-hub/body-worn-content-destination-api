@@ -117,6 +117,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if d, ok := s.dispatcher(r); ok && s.Sched != nil {
+		s.Sched.ReleaseViewer(d.ID)
+	}
 	http.SetCookie(w, &http.Cookie{Name: "wf_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
 	w.WriteHeader(http.StatusNoContent)
 }

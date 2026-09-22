@@ -8,6 +8,7 @@ const state = {
   tiles: [],
   timer: null,
   frameTimer: null,
+  watchChain: Promise.resolve(),
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -74,7 +75,13 @@ async function loadFloor() {
   await refreshAlerts();
 }
 
-async function watch(ids, profile) {
+function watch(ids, profile) {
+  const run = state.watchChain.then(() => watchNow(ids, profile));
+  state.watchChain = run.catch(() => {});
+  return run;
+}
+
+async function watchNow(ids, profile) {
   if (state.tileIds.length) {
     await fetch("/api/v1/wall/release", {
       method: "POST",
@@ -89,7 +96,7 @@ async function watch(ids, profile) {
   });
   if (!res.ok) return;
   const body = await res.json();
-  state.tileIds = ids;
+  state.tileIds = ids.slice();
   state.tiles = body.tiles || [];
   renderUplinks(body.uplinks || []);
   renderTiles();
@@ -296,11 +303,14 @@ function clock(iso) {
 }
 
 async function signOut() {
-  await fetch("/api/v1/session", { method: "DELETE" });
+  await state.watchChain.catch(() => {});
   clearInterval(state.timer);
   clearInterval(state.frameTimer);
+  state.tileIds = [];
+  state.tiles = [];
   state.me = null;
   state.selected = null;
+  await fetch("/api/v1/session", { method: "DELETE" });
   $("#app").classList.add("hidden");
   $("#login").classList.remove("hidden");
 }

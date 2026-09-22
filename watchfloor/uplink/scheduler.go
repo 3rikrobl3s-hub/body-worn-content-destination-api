@@ -154,6 +154,30 @@ func (s *Scheduler) Watch(uplinkID, cameraID, viewerID, profile string) (View, e
 	return c.view(), nil
 }
 
+// ReleaseViewer drops every camera a dispatcher was watching.
+// Shared pulls stay up while another dispatcher remains.
+func (s *Scheduler) ReleaseViewer(viewerID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.links {
+		changed := false
+		for camID, c := range st.cameras {
+			if _, ok := c.viewers[viewerID]; !ok {
+				continue
+			}
+			delete(c.viewers, viewerID)
+			changed = true
+			if len(c.viewers) == 0 {
+				delete(st.cameras, camID)
+				delete(s.owner, camID)
+			}
+		}
+		if changed {
+			st.rebalance()
+		}
+	}
+}
+
 // Release drops one viewer. The pull stays up while any viewer remains.
 func (s *Scheduler) Release(cameraID, viewerID string) {
 	s.mu.Lock()

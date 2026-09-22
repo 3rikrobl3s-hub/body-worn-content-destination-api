@@ -157,6 +157,31 @@ func TestCellularClipPullsAreSerializedInTheReserve(t *testing.T) {
 	rel()
 }
 
+func TestReleaseViewerFreesTheUplink(t *testing.T) {
+	s := New()
+	s.Register(Link{ID: "cell", Medium: Cellular, CapacityKbps: 20000})
+	if _, err := s.Watch("cell", "cam-a", "leaving", LowRes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Watch("cell", "cam-a", "staying", LowRes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Watch("cell", "cam-b", "leaving", LowRes); err != nil {
+		t.Fatal(err)
+	}
+	s.ReleaseViewer("leaving")
+	if _, ok := s.Camera("cam-b"); ok {
+		t.Fatal("camera stayed granted after its only viewer signed out")
+	}
+	v, ok := s.Camera("cam-a")
+	if !ok || v.Profile != LowRes || v.Kbps != LowResKbps {
+		t.Fatalf("shared camera was dropped or doubled: %+v ok %v", v, ok)
+	}
+	if got := s.Snapshot("cell").LiveUsedKbps; got != LowResKbps {
+		t.Fatalf("used %d after sign-out", got)
+	}
+}
+
 func TestPointToPointAllowsThreeClipPulls(t *testing.T) {
 	s := New()
 	s.Register(Link{ID: "p2p", Medium: PointToPoint, CapacityKbps: 100000})

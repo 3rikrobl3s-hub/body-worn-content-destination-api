@@ -428,6 +428,45 @@ func TestAdminTenantIsIsolatedFromOtherDispatchers(t *testing.T) {
 	}
 }
 
+func TestSignOutReleasesLiveGrants(t *testing.T) {
+	ts := demoServer(t)
+	defer ts.Close()
+	sup := authed(t)
+	login(t, ts.URL, sup, "demo-supervisor")
+	var cams struct {
+		Cameras []cameraDTO `json:"cameras"`
+	}
+	getJSON(t, sup, ts.URL+"/api/v1/cameras", &cams)
+	var id string
+	for _, c := range cams.Cameras {
+		if c.DefaultWall {
+			id = c.ID
+			break
+		}
+	}
+	res, err := sup.Post(ts.URL+"/api/v1/wall/watch", "application/json", strings.NewReader(`{"cameraIds":["`+id+`"],"profile":"lowres"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/session", nil)
+	res, err = sup.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout %d", res.StatusCode)
+	}
+	again := authed(t)
+	login(t, ts.URL, again, "demo-supervisor")
+	var wall watchResponse
+	getJSON(t, again, ts.URL+"/api/v1/wall", &wall)
+	if len(wall.Tiles) != 0 {
+		t.Fatalf("sign-out left %d live grants", len(wall.Tiles))
+	}
+}
+
 func TestConsoleShellIsServed(t *testing.T) {
 	ts := demoServer(t)
 	defer ts.Close()
