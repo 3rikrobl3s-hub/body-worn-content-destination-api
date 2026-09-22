@@ -355,7 +355,7 @@ func (c *Connector) captureLocked(it *Item) {
 	var body []byte
 	var err error
 	for i := 0; i < 2; i++ {
-		body, err = c.Exp.Export(it.LocalID, protocol.PreRoll, protocol.PostRoll)
+		body, err = c.Exp.Export(it.LocalID, it.CameraTime, protocol.PreRoll, protocol.PostRoll)
 		if err == nil {
 			break
 		}

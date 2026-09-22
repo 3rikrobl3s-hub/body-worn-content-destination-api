@@ -422,11 +422,11 @@ type watchExp struct {
 
 func (w *watchExp) Recording() bool  { return w.inner.Recording() }
 func (w *watchExp) EnsureRecording() { w.inner.EnsureRecording() }
-func (w *watchExp) Export(localID string, pre, post time.Duration) ([]byte, error) {
+func (w *watchExp) Export(localID string, at time.Time, pre, post time.Duration) ([]byte, error) {
 	for _, kind := range w.link.kinds() {
 		if kind == protocol.KindAlertCreated {
 			w.alertBefore = true
 		}
 	}
-	return w.inner.Export(localID, pre, post)
+	return w.inner.Export(localID, at, pre, post)
 }

@@ -6,7 +6,7 @@ The ACAP process detects locally, pushes `alert.created` before it uploads a ~5s
 
 Production transport is MQTT 5 over mutual TLS, with topics under `acap/{tenant}/{site}/{camera}/…`. This tree enforces the same JSON and ACL on an in-process session and on HTTPS (`cmd/hq-ingest`, `cmd/acap-connector`) so tests do not need a broker, Postgres, or Docker. The Postgres shape is `schema/postgres.sql`.
 
-`acap/manifest.json` is a reference package manifest. Building an `.eap` needs the Axis ACAP SDK, which is not in this repo.
+The camera package is `acap/`. `acap/app/hqconnect.c` reads the ACAP parameters and execs the Go connector. Build steps are in `acap/README.md`. The `.eap` step needs Docker and the ACAP Native SDK image.
 
 ```bash
 go test ./acaplink/...

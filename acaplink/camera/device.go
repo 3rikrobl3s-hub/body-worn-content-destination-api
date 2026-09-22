@@ -16,7 +16,7 @@ var ErrDetailShed = errors.New("detail live shed: mosaic preferred")
 type Exporter interface {
 	Recording() bool
 	EnsureRecording()
-	Export(localID string, pre, post time.Duration) ([]byte, error)
+	Export(localID string, at time.Time, pre, post time.Duration) ([]byte, error)
 }
 
 // SDRecorder is the on-camera export path. EnsureRecording sticks on.
@@ -45,13 +45,14 @@ func (r *SDRecorder) EnsureRecording() {
 }
 
 // Export returns a small stand-in for the ~5s SD window.
-func (r *SDRecorder) Export(localID string, pre, post time.Duration) ([]byte, error) {
+func (r *SDRecorder) Export(localID string, at time.Time, pre, post time.Duration) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.on = true
 	r.Exports++
 	r.LastPre = pre
 	r.LastPost = post
+	_ = at
 	if r.Fail {
 		return nil, errors.New("sd export failed")
 	}

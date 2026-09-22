@@ -183,12 +183,12 @@ type gateExp struct {
 
 func (g *gateExp) Recording() bool  { return g.inner.Recording() }
 func (g *gateExp) EnsureRecording() { g.inner.EnsureRecording() }
-func (g *gateExp) Export(localID string, pre, post time.Duration) ([]byte, error) {
+func (g *gateExp) Export(localID string, at time.Time, pre, post time.Duration) ([]byte, error) {
 	if g.started != nil {
 		g.once.Do(func() { close(g.started) })
 		<-g.release
 	}
-	return g.inner.Export(localID, pre, post)
+	return g.inner.Export(localID, at, pre, post)
 }
 
 type errString string
