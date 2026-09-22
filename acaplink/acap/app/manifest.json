@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "2.2.0",
+  "acapPackageConf": {
+    "setup": {
+      "appName": "hqconnect",
+      "friendlyName": "HQ Connect",
+      "vendor": "Watchfloor",
+      "vendorId": "1234567890",
+      "version": "0.1.0",
+      "runMode": "respawn",
+      "compatibleOsVersions": [
+        {
+          "max": "13"
+        }
+      ]
+    },
+    "configuration": {
+      "paramConfig": [
+        {
+          "name": "HqEndpoint",
+          "type": "string",
+          "default": "https://ingest.example.com"
+        },
+        {
+          "name": "Tenant",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "Site",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "Camera",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "MosaicURL",
+          "type": "string",
+          "default": "rtsp://127.0.0.1/axis-media/media.amp?profile=mosaic"
+        },
+        {
+          "name": "DetailURL",
+          "type": "string",
+          "default": "rtsp://127.0.0.1/axis-media/media.amp?profile=detail"
+        }
+      ]
+    }
+  }
+}
